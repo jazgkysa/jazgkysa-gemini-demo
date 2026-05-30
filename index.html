@@ -1,0 +1,947 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>WebGL Camera Water Ripples</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        body,
+        html {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #050508;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+        }
+
+        #error-display {
+            position: absolute;
+            top: 15px;
+            left: 15px;
+            right: 15px;
+            background: rgba(220, 38, 38, 0.9);
+            color: #fff;
+            padding: 15px;
+            border-radius: 10px;
+            font-family: monospace;
+            font-size: 13px;
+            white-space: pre-wrap;
+            z-index: 999;
+            display: none;
+            max-height: 80vh;
+            overflow-y: auto;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+        }
+
+        .ui-btn {
+            background: rgba(255, 255, 255, 0.12);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            color: white;
+            padding: 12px 24px;
+            font-size: 14px;
+            font-weight: 600;
+            letter-spacing: 1px;
+            border-radius: 30px;
+            cursor: pointer;
+            transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.3);
+        }
+
+        .ui-btn:active {
+            transform: scale(0.95);
+            background: rgba(255, 255, 255, 0.25);
+        }
+
+        #btn-toggle-cam {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            z-index: 10;
+        }
+
+        #mode-container {
+            position: absolute;
+            bottom: 45px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            gap: 15px;
+            z-index: 10;
+        }
+
+        .mode-btn {
+            min-width: 120px;
+        }
+
+        .mode-btn.active {
+            background: rgba(255, 255, 255, 0.95);
+            color: #000;
+            border-color: #fff;
+            box-shadow: 0 8px 25px rgba(255, 255, 255, 0.35);
+        }
+
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: rgba(255, 255, 255, 0.95);
+            font-size: 15px;
+            letter-spacing: 1px;
+            pointer-events: none;
+            z-index: 5;
+            background: rgba(10, 10, 15, 0.85);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+            padding: 14px 28px;
+            border-radius: 50px;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+            text-align: center;
+            line-height: 1.5;
+        }
+
+        #loading span {
+            display: block;
+            font-size: 11px;
+            color: rgba(255, 255, 255, 0.5);
+            margin-top: 4px;
+        }
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/hands.js" crossorigin="anonymous"></script>
+</head>
+
+<body>
+
+    <div id="error-display"></div>
+    <div id="loading">
+        正在加载高精度引擎...
+        <span>(加载完毕后请允许摄像头访问授权)</span>
+    </div>
+
+    <button id="btn-toggle-cam" class="ui-btn">切换摄像头</button>
+
+    <div id="mode-container">
+        <button id="btn-liquid" class="ui-btn mode-btn active">LIQUID</button>
+        <button id="btn-crystal" class="ui-btn mode-btn">CRYSTAL</button>
+    </div>
+
+    <canvas id="glCanvas"></canvas>
+    <div id="fps-display"
+        style="position:absolute;top:20px;left:20px;color:white;font-size:12px;font-family:monospace;background:rgba(0,0,0,0.5);padding:5px 10px;border-radius:5px;z-index:10;">
+    </div>
+    <video id="video" playsinline webkit-playsinline autoplay muted loop
+        style="position:absolute;top:0;left:0;width:1px;height:1px;opacity:0;"></video>
+
+    <script>
+        const canvas = document.getElementById('glCanvas');
+        const video = document.getElementById('video');
+        const errorDisplay = document.getElementById('error-display');
+        const loadingDisplay = document.getElementById('loading');
+
+        let gl;
+        let simWidth = 512, simHeight = 512;
+        let fboA, fboB;
+        let simProgram, renderProgram;
+        let quadBuffer;
+
+        let currentFacingMode = 'user';
+        let isSwitchingCamera = false;
+        let currentMode = 0.0;
+        let isVideoPlaying = false;
+        let hasCameraAccess = false;
+        let lastFrameTime = 0;
+        let frameCount = 0;
+        let fps = 60;
+
+        function mix(a, b, t) {
+            return a * (1.0 - t) + b * t;
+        }
+
+        // 交互通道：保存物理惯性与预测状态
+        let fingers = Array(10).fill(null).map(() => ({
+            x: 0, y: 0, px: 0, py: 0,
+            vx: 0, vy: 0, // 瞬时速度
+            active: 0.0,
+            extended: false // 维持上一帧的伸直状态锁
+        }));
+        let targetFingers = Array(10).fill(null).map(() => ({ x: 0, y: 0, active: 0.0, extended: false }));
+        let touchSlotMap = {}; // 存储触摸事件到插槽的映射
+
+        const fStartBuffer = new Float32Array(20);
+        const fEndBuffer = new Float32Array(20);
+        const fActiveBuffer = new Float32Array(10);
+
+        function showError(msg) {
+            errorDisplay.style.display = 'block';
+            errorDisplay.textContent += msg + '\n';
+            console.error(msg);
+        }
+
+        // --- WebGL 着色器 ---
+
+        const vsSource = `
+      attribute vec2 a_position;
+      varying vec2 v_uv;
+      void main() {
+        v_uv = a_position * 0.5 + 0.5;
+        gl_Position = vec4(a_position, 0.0, 1.0);
+      }
+    `;
+
+        const simFsSource = `
+      precision highp float;
+      varying vec2 v_uv;
+      uniform sampler2D u_simTex;
+      uniform vec2 u_texelSize;
+      uniform float u_waveSpeed;
+      uniform float u_radius;
+      uniform float u_strength;
+      uniform float u_aspect;
+      
+      uniform vec2 u_fStart[10];
+      uniform vec2 u_fEnd[10];
+      uniform float u_fActive[10];
+
+      float capsuleSDF(vec2 p, vec2 a, vec2 b, float r) {
+        vec2 pa = p - a, ba = b - a;
+        float dot_ba = dot(ba, ba);
+        float h = mix(clamp(dot(pa, ba) / max(dot_ba, 0.00001), 0.0, 1.0), 0.0, step(dot_ba, 0.000001));
+        return length(pa - ba * h) - r;
+      }
+
+      void main() {
+        vec4 centerData = texture2D(u_simTex, v_uv);
+        float hc = centerData.r - 0.5;
+        float hp = centerData.g - 0.5;
+
+        float n  = texture2D(u_simTex, v_uv + vec2(0.0, u_texelSize.y)).r - 0.5;
+        float s  = texture2D(u_simTex, v_uv - vec2(0.0, u_texelSize.y)).r - 0.5;
+        float e  = texture2D(u_simTex, v_uv + vec2(u_texelSize.x, 0.0)).r - 0.5;
+        float w  = texture2D(u_simTex, v_uv + vec2(-u_texelSize.x, 0.0)).r - 0.5;
+        
+        float nw = texture2D(u_simTex, v_uv + vec2(-u_texelSize.x, u_texelSize.y)).r - 0.5;
+        float ne = texture2D(u_simTex, v_uv + vec2(u_texelSize.x, u_texelSize.y)).r - 0.5;
+        float sw = texture2D(u_simTex, v_uv + vec2(-u_texelSize.x, -u_texelSize.y)).r - 0.5;
+        float se = texture2D(u_simTex, v_uv + vec2(u_texelSize.x, -u_texelSize.y)).r - 0.5;
+
+        float ortho = n + s + e + w;
+        float diag = nw + ne + sw + se;
+        float laplacian = hc * (-10.0 / 3.0) + ortho * (2.0 / 3.0) + diag * (1.0 / 6.0);
+
+        float hnew = 2.0 * hc - hp + u_waveSpeed * laplacian;
+
+        float amp = abs(hnew);
+        float damping = mix(0.9, 0.97, smoothstep(0.001, 0.04, amp));
+        hnew *= damping;
+
+        vec2 aspectScale = vec2(u_aspect, 1.0);
+        vec2 p = v_uv * aspectScale;
+        float interaction = 0.0;
+
+        for(int i = 0; i < 10; i++) {
+          if(u_fActive[i] < 0.5) continue;
+          vec2 a = u_fStart[i] * aspectScale;
+          vec2 b = u_fEnd[i] * aspectScale;
+          float d = capsuleSDF(p, a, b, u_radius * 0.4);
+          
+          float force = (1.0 - smoothstep(-u_radius * 0.6, u_radius * 0.15, d)) * u_fActive[i];
+          interaction -= force * u_strength * 1.1;
+        }
+
+        hnew += interaction;
+        hnew = clamp(hnew, -0.5, 0.5);
+
+        gl_FragColor = vec4(hnew + 0.5, hc + 0.5, 0.0, 1.0);
+      }
+    `;
+
+        const renderFsSource = `
+      precision mediump float;
+      varying vec2 v_uv;
+      uniform sampler2D u_simTex;
+      uniform sampler2D u_camTex;
+      uniform vec2 u_texelSize;
+      uniform float u_mirror;
+      uniform float u_mode; 
+      uniform float u_hasCam; 
+
+      void main() {
+        vec2 camUV = v_uv;
+        camUV.x = mix(camUV.x, 1.0 - camUV.x, u_mirror);
+
+        float hc = texture2D(u_simTex, v_uv).r - 0.5;
+        float hL = texture2D(u_simTex, v_uv - vec2(u_texelSize.x, 0.0)).r - 0.5;
+        float hR = texture2D(u_simTex, v_uv + vec2(u_texelSize.x, 0.0)).r - 0.5;
+        float hD = texture2D(u_simTex, v_uv - vec2(0.0, u_texelSize.y)).r - 0.5;
+        float hU = texture2D(u_simTex, v_uv + vec2(0.0, u_texelSize.y)).r - 0.5;
+
+        vec2 grad = vec2(hR - hL, hU - hD) * 0.5;
+        float laplacian = (hL + hR + hD + hU - 4.0 * hc);
+        
+        float refrStrength = mix(1.0, 1.5, u_mode); 
+        float lensStrength = mix(0.6, 1.0, u_mode);
+        float normalScale  = mix(35.0, 60.0, u_mode);
+        float specShininess1 = mix(80.0, 180.0, u_mode);
+        float specShininess2 = mix(20.0, 35.0, u_mode);
+
+        vec2 totalOffset = grad * (refrStrength + laplacian * lensStrength);
+
+        vec2 uvR = camUV + totalOffset * 1.0;
+        vec2 uvG = camUV + totalOffset * 1.005;
+        vec2 uvB = camUV + totalOffset * 1.01;
+
+        vec3 baseColor;
+        vec3 fallbackBg = mix(vec3(0.08, 0.12, 0.22), vec3(0.18, 0.08, 0.26), v_uv.y) + vec3(v_uv.x * 0.1);
+        
+        vec3 camColor = vec3(
+          texture2D(u_camTex, clamp(uvR, 0.001, 0.999)).r,
+          texture2D(u_camTex, clamp(uvG, 0.001, 0.999)).g,
+          texture2D(u_camTex, clamp(uvB, 0.001, 0.999)).b
+        );
+
+        baseColor = mix(fallbackBg, camColor * 1.2, u_hasCam);
+
+        vec3 normal = normalize(vec3(-grad * normalScale, 1.0));
+        vec3 view = vec3(0.0, 0.0, 1.0);
+
+        float R0 = mix(0.08, 0.18, u_mode); 
+        float cosTheta = max(dot(normal, view), 0.0);
+        float fresnel = R0 + (1.0 - R0) * pow(1.0 - cosTheta, 2.8);
+        
+        vec3 skyColor = mix(vec3(0.6, 0.75, 0.95), vec3(0.8, 0.9, 1.0), u_mode);
+        baseColor = mix(baseColor, skyColor, fresnel * mix(0.8, 1.0, u_mode));
+
+        vec3 warmBright = mix(vec3(0.4, 0.32, 0.08), vec3(0.55, 0.45, 0.12), u_mode);
+        vec3 coolDark   = mix(vec3(-0.08, -0.07, 0.18), vec3(-0.22, -0.18, 0.28), u_mode);
+        vec3 depthEffect = mix(hc * coolDark * -1.0, hc * warmBright, step(0.0, hc));
+        baseColor += depthEffect * 2.0;
+
+        vec3 lightDir = normalize(vec3(0.65, 0.75, 0.35)); 
+        vec3 halfVec = normalize(view + lightDir);
+        float NdotH = max(dot(normal, halfVec), 0.0);
+        
+        float specSharp = pow(NdotH, specShininess1) * mix(1.5, 2.5, u_mode); 
+        float specSheen = pow(NdotH, specShininess2) * mix(0.5, 0.9, u_mode); 
+        baseColor += vec3(specSharp + specSheen);
+
+        vec3 mappedColor = baseColor / (baseColor + vec3(0.06));
+        baseColor = mix(baseColor, mappedColor, smoothstep(0.65, 1.45, max(baseColor.r, max(baseColor.g, baseColor.b))));
+
+        gl_FragColor = vec4(clamp(baseColor, 0.0, 1.0), 1.0);
+      }
+    `;
+
+        // --- WebGL 初始化方法 ---
+
+        function createShader(gl, type, source) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                showError(`着色器编译失败: ` + gl.getShaderInfoLog(shader));
+                gl.deleteShader(shader);
+                return null;
+            }
+            return shader;
+        }
+
+        function createProgram(gl, vsSrc, fsSrc) {
+            const vs = createShader(gl, gl.VERTEX_SHADER, vsSrc);
+            const fs = createShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+            const program = gl.createProgram();
+            gl.attachShader(program, vs);
+            gl.attachShader(program, fs);
+            gl.linkProgram(program);
+            if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+                showError("着色器链接失败: " + gl.getProgramInfoLog(program));
+                return null;
+            }
+            return program;
+        }
+
+        function createFBO(w, h) {
+            const tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+            const fbo = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+
+            gl.viewport(0, 0, w, h);
+            gl.clearColor(0.5, 0.5, 0.0, 1.0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+
+            return { fbo, texture: tex };
+        }
+
+        function initGL() {
+            gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+            if (!gl) {
+                showError("当前设备不支持 WebGL1");
+                return;
+            }
+
+            simProgram = createProgram(gl, vsSource, simFsSource);
+            renderProgram = createProgram(gl, vsSource, renderFsSource);
+
+            quadBuffer = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+                -1, -1, 1, -1, -1, 1,
+                -1, 1, 1, -1, 1, 1
+            ]), gl.STATIC_DRAW);
+
+            gl.camTexture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, gl.camTexture);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+            resizeBuffers();
+        }
+
+        function resizeBuffers() {
+            const dpr = Math.min(window.devicePixelRatio, 1.5);
+            canvas.width = window.innerWidth * dpr;
+            canvas.height = window.innerHeight * dpr;
+
+            simWidth = 512;
+            simHeight = Math.floor(512 * (window.innerHeight / window.innerWidth));
+
+            if (fboA) {
+                gl.deleteFramebuffer(fboA.fbo); gl.deleteTexture(fboA.texture);
+                gl.deleteFramebuffer(fboB.fbo); gl.deleteTexture(fboB.texture);
+            }
+
+            fboA = createFBO(simWidth, simHeight);
+            fboB = createFBO(simWidth, simHeight);
+        }
+
+        window.addEventListener('resize', () => {
+            if (gl) resizeBuffers();
+        });
+
+        // --- 摄像头控制及权限流 ---
+
+        async function setupCamera() {
+            isVideoPlaying = false;
+            loadingDisplay.style.display = 'block';
+
+            if (window.localStream) {
+                window.localStream.getTracks().forEach(track => track.stop());
+            }
+
+            const constraints = {
+                audio: false,
+                video: {
+                    facingMode: currentFacingMode,
+                    width: { ideal: 640 },
+                    height: { ideal: 480 },
+                    frameRate: { ideal: 30 }
+                }
+            };
+
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                window.localStream = stream;
+                video.srcObject = stream;
+
+                video.setAttribute('playsinline', 'true');
+                video.setAttribute('webkit-playsinline', 'true');
+                video.setAttribute('autoplay', 'true');
+                video.setAttribute('muted', 'true');
+
+                await video.play();
+
+                if (handsModuleLoaded && hands) {
+                    hands.setOptions({ selfieMode: (currentFacingMode === 'user') });
+                }
+
+                // 清除手指状态
+                for (let i = 0; i < 10; i++) {
+                    fingers[i].active = 0.0;
+                    fingers[i].extended = false;
+                    fingers[i].vx = 0;
+                    fingers[i].vy = 0;
+                    targetFingers[i].active = 0.0;
+                    targetFingers[i].extended = false;
+                }
+                activeTouches = {};
+                touchSlotMap = {};
+
+                isVideoPlaying = true;
+                hasCameraAccess = true;
+                isSwitchingCamera = false;
+            } catch (err) {
+                console.warn("未能启动摄像头，正在切换到触控纯数字背景模式:", err);
+                hasCameraAccess = false;
+                loadingDisplay.style.display = 'none';
+                isSwitchingCamera = false;
+            }
+        }
+
+        // --- MediaPipe 状态回调与监听 ---
+
+        let handsModuleLoaded = false;
+        let hands;
+
+        try {
+            hands = new Hands({
+                locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/${file}`
+            });
+
+            // 针对中端手机极致降载加速
+            hands.setOptions({
+                maxNumHands: 2,
+                modelComplexity: 0, // 降低到0，大幅缩短单帧推理耗时
+                minDetectionConfidence: 0.45,
+                minTrackingConfidence: 0.45,
+                selfieMode: true
+            });
+
+            hands.onResults((results) => {
+                loadingDisplay.style.display = 'none';
+
+                // 重设目标状态
+                for (let i = 0; i < 10; i++) {
+                    targetFingers[i].active = 0.0;
+                }
+
+                if (results.multiHandLandmarks) {
+                    // 三维辅助数学运算
+                    const getVec3D = (p1, p2) => ({ x: p2.x - p1.x, y: p2.y - p1.y, z: p2.z - p1.z });
+                    const norm3D = (v) => {
+                        const len = Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+                        return len > 0.00001 ? { x: v.x / len, y: v.y / len, z: v.z / len } : { x: 0, y: 0, z: 0 };
+                    };
+                    const dot3D = (v1, v2) => v1.x * v2.x + v1.y * v2.y + v1.z * v2.z;
+
+                    results.multiHandLandmarks.forEach((lms, handIdx) => {
+                        if (handIdx >= 2) return;
+
+                        const worldLms = results.multiHandWorldLandmarks ? results.multiHandWorldLandmarks[handIdx] : null;
+                        const geomSource = worldLms || lms;
+
+                        const baseSlot = handIdx * 5;
+
+                        // 手指关键骨节映射
+                        const configs = [
+                            { slot: 0, mcp: 2, pip: 3, dip: 3, tip: 4, isThumb: true },
+                            { slot: 1, mcp: 5, pip: 6, dip: 7, tip: 8, isThumb: false },
+                            { slot: 2, mcp: 9, pip: 10, dip: 11, tip: 12, isThumb: false },
+                            { slot: 3, mcp: 13, pip: 14, dip: 15, tip: 16, isThumb: false },
+                            { slot: 4, mcp: 17, pip: 18, dip: 19, tip: 20, isThumb: false }
+                        ];
+
+                        configs.forEach(config => {
+                            const mcp = geomSource[config.mcp];
+                            const pip = geomSource[config.pip];
+                            const dip = geomSource[config.isThumb ? config.pip : config.dip];
+                            const tip = geomSource[config.tip];
+
+                            let isExtended = false;
+                            const slotIdx = baseSlot + config.slot;
+
+                            // 获取上一帧该槽位是否本身就已经处于“伸直”判定锁
+                            const wasExtended = fingers[slotIdx].extended;
+
+                            if (config.isThumb) {
+                                // 拇指：利用 MCP -> PIP 与 PIP -> TIP 的夹角（共线性）来识别是否张开
+                                const v1 = norm3D(getVec3D(mcp, pip));
+                                const v2 = norm3D(getVec3D(pip, tip));
+                                const cos = dot3D(v1, v2);
+                                // 滞后判定，放宽阈值。已张开时阈值降至 0.65 (约 50°)，未张开时降低到 0.74 (约 42°)
+                                const threshold = wasExtended ? 0.65 : 0.74;
+                                isExtended = cos > threshold;
+                            } else {
+                                // 其它手指：通过比对 3D 骨节的方向共线性来精确判定是否伸直
+                                const v1 = norm3D(getVec3D(mcp, pip));
+                                const v2 = norm3D(getVec3D(pip, dip));
+                                const v3 = norm3D(getVec3D(dip, tip));
+
+                                const cos1 = dot3D(v1, v2);
+                                const cos2 = dot3D(v2, v3);
+
+                                // 【核心优化：放宽松弛/微弯状态下的识别，只有完全曲折才断开波纹】
+                                // 开启判定阈值从 0.85 (严苛) 下调至 0.68 (微弯半抓握状态仍旧正常识别，允许约 47° 弯曲)
+                                // 退出判定阈值从 0.76 下调至 0.50 (完全曲折，即夹角达到 60° 时才认为手指彻底扣回并切断水花)
+                                const threshold = wasExtended ? 0.50 : 0.68;
+                                isExtended = (cos1 > threshold) && (cos2 > threshold);
+                            }
+
+                            if (isExtended) {
+                                const renderTip = lms[config.tip];
+                                targetFingers[slotIdx].x = renderTip.x;
+                                targetFingers[slotIdx].y = 1.0 - renderTip.y;
+                                targetFingers[slotIdx].active = 1.0;
+                                targetFingers[slotIdx].extended = true;
+                            } else {
+                                targetFingers[slotIdx].extended = false;
+                            }
+                        });
+                    });
+                }
+            });
+            handsModuleLoaded = true;
+        } catch (e) {
+            console.error("MediaPipe 初始化失败，进入备用触控模式：", e);
+            handsModuleLoaded = false;
+        }
+
+        // --- 物理手指状态混合运算器 (引入预测预测滤波器 Extrapolator) ---
+
+        function getCombinedInteractionData() {
+            for (let i = 0; i < 10; i++) {
+                const target = targetFingers[i];
+                if (target.active > 0.5) {
+                    if (fingers[i].active < 0.5) {
+                        // 首帧初始化位置，不生成速度，避免拉扯水纹
+                        fingers[i].x = target.x;
+                        fingers[i].y = target.y;
+                        fingers[i].px = target.x;
+                        fingers[i].py = target.y;
+                        fingers[i].vx = 0;
+                        fingers[i].vy = 0;
+                        fingers[i].active = 1.0;
+                        fingers[i].extended = true;
+                    } else {
+                        // 1. 标准平滑插值，降低传感器本身的散斑噪声
+                        const filterFactor = 0.42;
+                        const newFilteredX = fingers[i].x * (1.0 - filterFactor) + target.x * filterFactor;
+                        const newFilteredY = fingers[i].y * (1.0 - filterFactor) + target.y * filterFactor;
+
+                        // 2. 估计当前的瞬时速度量 (像素位移/帧)
+                        const rawVx = newFilteredX - fingers[i].x;
+                        const rawVy = newFilteredY - fingers[i].y;
+
+                        // 速度也需要轻微滤波，防止突变
+                        fingers[i].vx = fingers[i].vx * 0.55 + rawVx * 0.45;
+                        fingers[i].vy = fingers[i].vy * 0.55 + rawVy * 0.45;
+
+                        // 3. 惯性物理外推算法（当移动速度快时，预测其前方的落点位置，完美抵消推理延迟）
+                        const extrapolationStrength = 1.15;
+                        const predictedX = newFilteredX + fingers[i].vx * extrapolationStrength;
+                        const predictedY = newFilteredY + fingers[i].vy * extrapolationStrength;
+
+                        fingers[i].px = fingers[i].x;
+                        fingers[i].py = fingers[i].y;
+
+                        // 写入预测更新后的实际渲染物理落点
+                        fingers[i].x = Math.max(0.0, Math.min(1.0, predictedX));
+                        fingers[i].y = Math.max(0.0, Math.min(1.0, predictedY));
+
+                        fingers[i].active = 1.0;
+                        fingers[i].extended = true;
+                    }
+                } else {
+                    fingers[i].active = 0.0;
+                    fingers[i].extended = false;
+                    fingers[i].vx *= 0.7; // 阻尼衰减速度
+                    fingers[i].vy *= 0.7;
+                }
+            }
+
+            // 屏幕多点接触映射融合
+            let activeTouchIds = Object.keys(activeTouches);
+            activeTouchIds.forEach((id) => {
+                const touchData = activeTouches[id];
+                if (touchSlotMap[id] === undefined) {
+                    let assignedSlot = -1;
+                    for (let s = 0; s < 10; s++) {
+                        if (targetFingers[s].active < 0.5 && fingers[s].active < 0.5 && Object.values(touchSlotMap).indexOf(s) === -1) {
+                            assignedSlot = s;
+                            break;
+                        }
+                    }
+                    if (assignedSlot !== -1) {
+                        touchSlotMap[id] = assignedSlot;
+                        fingers[assignedSlot].x = touchData.x;
+                        fingers[assignedSlot].y = touchData.y;
+                        fingers[assignedSlot].px = touchData.x;
+                        fingers[assignedSlot].py = touchData.y;
+                        fingers[assignedSlot].active = 1.0;
+                    }
+                } else {
+                    const assignedSlot = touchSlotMap[id];
+                    fingers[assignedSlot].px = fingers[assignedSlot].x;
+                    fingers[assignedSlot].py = fingers[assignedSlot].y;
+                    fingers[assignedSlot].x = touchData.x;
+                    fingers[assignedSlot].y = touchData.y;
+                    fingers[assignedSlot].active = 1.0;
+                }
+            });
+
+            for (let id in touchSlotMap) {
+                if (activeTouches[id] === undefined) {
+                    const assignedSlot = touchSlotMap[id];
+                    fingers[assignedSlot].active = 0.0;
+                    delete touchSlotMap[id];
+                }
+            }
+        }
+
+        // --- 屏幕直接触控保耐压绑定 ---
+
+        function handleTouchStart(e) {
+            e.preventDefault();
+            const rect = canvas.getBoundingClientRect();
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                let touch = e.changedTouches[i];
+                let tx = (touch.clientX - rect.left) / rect.width;
+                let ty = 1.0 - (touch.clientY - rect.top) / rect.height;
+                activeTouches[touch.identifier] = { x: tx, y: ty, px: tx, py: ty };
+            }
+        }
+
+        function handleTouchMove(e) {
+            e.preventDefault();
+            const rect = canvas.getBoundingClientRect();
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                let touch = e.changedTouches[i];
+                let tData = activeTouches[touch.identifier];
+                if (tData) {
+                    let tx = (touch.clientX - rect.left) / rect.width;
+                    let ty = 1.0 - (touch.clientY - rect.top) / rect.height;
+                    tData.px = tData.x;
+                    tData.py = tData.y;
+                    tData.x = tx;
+                    tData.y = ty;
+                }
+            }
+        }
+
+        function handleTouchEnd(e) {
+            e.preventDefault();
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                let touch = e.changedTouches[i];
+                delete activeTouches[touch.identifier];
+            }
+        }
+
+        // 鼠标触控兼容
+        let isMouseDown = false;
+
+        function handleMouseDown(e) {
+            isMouseDown = true;
+            const rect = canvas.getBoundingClientRect();
+            let tx = (e.clientX - rect.left) / rect.width;
+            let ty = 1.0 - (e.clientY - rect.top) / rect.height;
+            activeTouches['mouse'] = { x: tx, y: ty, px: tx, py: ty };
+        }
+
+        function handleMouseMove(e) {
+            if (!isMouseDown) return;
+            const rect = canvas.getBoundingClientRect();
+            let tx = (e.clientX - rect.left) / rect.width;
+            let ty = 1.0 - (e.clientY - rect.top) / rect.height;
+            let tData = activeTouches['mouse'];
+            if (tData) {
+                tData.px = tData.x;
+                tData.py = tData.y;
+                tData.x = tx;
+                tData.y = ty;
+            }
+        }
+
+        function handleMouseUp() {
+            isMouseDown = false;
+            delete activeTouches['mouse'];
+        }
+
+        canvas.addEventListener('touchstart', handleTouchStart, { passive: false });
+        canvas.addEventListener('touchmove', handleTouchMove, { passive: false });
+        canvas.addEventListener('touchend', handleTouchEnd, { passive: false });
+        canvas.addEventListener('touchcancel', handleTouchEnd, { passive: false });
+
+        canvas.addEventListener('mousedown', handleMouseDown);
+        canvas.addEventListener('mousemove', handleMouseMove);
+        window.addEventListener('mouseup', handleMouseUp);
+
+        // --- 摄像头非阻塞数据分析管道 ---
+
+        let isProcessingFrame = false;
+
+        async function processVideoFrame() {
+            if (handsModuleLoaded && isVideoPlaying && hasCameraAccess && !isProcessingFrame) {
+                if (video.readyState >= video.HAVE_CURRENT_DATA) {
+                    isProcessingFrame = true;
+                    try {
+                        // 异步非阻塞形式传输，允许在 GPU 繁忙时跳帧，绝不卡死主渲染线程
+                        await hands.send({ image: video });
+                    } catch (e) {
+                        console.warn("MediaPipe 管道帧丢失:", e);
+                    } finally {
+                        isProcessingFrame = false;
+                    }
+                }
+            }
+        }
+
+        // 使用帧回调机制或者高响应性动画帧更新 MediaPipe，彻底消除由于 setInterval 造成的顿挫积压
+        function triggerMediaPipeLoop() {
+            processVideoFrame().then(() => {
+                if (video.requestVideoFrameCallback) {
+                    video.requestVideoFrameCallback(triggerMediaPipeLoop);
+                } else {
+                    requestAnimationFrame(triggerMediaPipeLoop);
+                }
+            });
+        }
+
+        // --- 渲染循环 ---
+
+        function loop(timestamp) {
+            requestAnimationFrame(loop);
+            if (!gl) return;
+
+            frameCount++;
+            if (timestamp - lastFrameTime >= 1000) {
+                fps = frameCount;
+                frameCount = 0;
+                lastFrameTime = timestamp;
+                document.getElementById('fps-display').textContent = `FPS: ${fps} | Delay Predictor: Active`;
+            }
+
+            getCombinedInteractionData();
+
+            if (isVideoPlaying && hasCameraAccess && video.readyState >= video.HAVE_CURRENT_DATA) {
+                try {
+                    gl.bindTexture(gl.TEXTURE_2D, gl.camTexture);
+                    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+                    loadingDisplay.style.display = 'none';
+                } catch (texErr) {
+                    console.warn("上传摄像头纹理时出错:", texErr);
+                }
+            }
+
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fboB.fbo);
+            gl.viewport(0, 0, simWidth, simHeight);
+            gl.useProgram(simProgram);
+
+            gl.uniform2f(gl.getUniformLocation(simProgram, "u_texelSize"), 1.0 / simWidth, 1.0 / simHeight);
+            gl.uniform1f(gl.getUniformLocation(simProgram, "u_waveSpeed"), 0.15);
+            gl.uniform1f(gl.getUniformLocation(simProgram, "u_radius"), mix(0.04, 0.06, currentMode));
+            gl.uniform1f(gl.getUniformLocation(simProgram, "u_strength"), mix(0.06, 0.09, currentMode));
+            gl.uniform1f(gl.getUniformLocation(simProgram, "u_aspect"), simWidth / simHeight);
+
+            for (let i = 0; i < 10; i++) {
+                fStartBuffer[i * 2] = fingers[i].px;
+                fStartBuffer[i * 2 + 1] = fingers[i].py;
+                fEndBuffer[i * 2] = fingers[i].x;
+                fEndBuffer[i * 2 + 1] = fingers[i].y;
+                fActiveBuffer[i] = fingers[i].active;
+            }
+            gl.uniform2fv(gl.getUniformLocation(simProgram, "u_fStart"), fStartBuffer);
+            gl.uniform2fv(gl.getUniformLocation(simProgram, "u_fEnd"), fEndBuffer);
+            gl.uniform1fv(gl.getUniformLocation(simProgram, "u_fActive"), fActiveBuffer);
+
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, fboA.texture);
+            gl.uniform1i(gl.getUniformLocation(simProgram, "u_simTex"), 0);
+
+            gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+            gl.vertexAttribPointer(gl.getAttribLocation(simProgram, "a_position"), 2, gl.FLOAT, false, 0, 0);
+            gl.enableVertexAttribArray(gl.getAttribLocation(simProgram, "a_position"));
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, canvas.width, canvas.height);
+            gl.useProgram(renderProgram);
+
+            gl.uniform2f(gl.getUniformLocation(renderProgram, "u_texelSize"), 1.0 / simWidth, 1.0 / simHeight);
+
+            const mirrorValue = isSwitchingCamera ? 0.0 : ((currentFacingMode === 'user') ? 1.0 : 0.0);
+            gl.uniform1f(gl.getUniformLocation(renderProgram, "u_mirror"), mirrorValue);
+
+            gl.uniform1f(gl.getUniformLocation(renderProgram, "u_mode"), currentMode);
+            gl.uniform1f(gl.getUniformLocation(renderProgram, "u_hasCam"), hasCameraAccess ? 1.0 : 0.0);
+
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, fboB.texture);
+            gl.uniform1i(gl.getUniformLocation(renderProgram, "u_simTex"), 0);
+
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, gl.camTexture);
+            gl.uniform1i(gl.getUniformLocation(renderProgram, "u_camTex"), 1);
+
+            gl.vertexAttribPointer(gl.getAttribLocation(renderProgram, "a_position"), 2, gl.FLOAT, false, 0, 0);
+            gl.enableVertexAttribArray(gl.getAttribLocation(renderProgram, "a_position"));
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+            let temp = fboA;
+            fboA = fboB;
+            fboB = temp;
+        }
+
+        // --- 界面控制与入口程序 ---
+
+        document.getElementById('btn-toggle-cam').addEventListener('click', () => {
+            currentFacingMode = (currentFacingMode === 'user') ? 'environment' : 'user';
+            isSwitchingCamera = true;
+            setupCamera();
+        });
+
+        const liquidBtn = document.getElementById('btn-liquid');
+        const crystalBtn = document.getElementById('btn-crystal');
+
+        liquidBtn.addEventListener('click', () => {
+            currentMode = 0.0;
+            liquidBtn.classList.add('active');
+            crystalBtn.classList.remove('active');
+        });
+
+        crystalBtn.addEventListener('click', () => {
+            currentMode = 1.0;
+            crystalBtn.classList.add('active');
+            liquidBtn.classList.remove('active');
+        });
+
+        async function main() {
+            initGL();
+            await setupCamera();
+
+            setTimeout(() => {
+                if (loadingDisplay.style.display !== 'none') {
+                    loadingDisplay.innerHTML = "已切入高相容直接触屏交互模式 👆";
+                    setTimeout(() => {
+                        loadingDisplay.style.display = 'none';
+                    }, 2000);
+                }
+            }, 5000);
+
+            triggerMediaPipeLoop();
+            requestAnimationFrame(loop);
+        }
+
+        window.onload = main;
+    </script>
+</body>
+
+</html>
